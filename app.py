@@ -3,7 +3,6 @@ import threading
 import queue
 import requests
 import logging
-import socketio
 import json
 import os
 import platform
@@ -99,7 +98,7 @@ class TipplyBridgeApp:
             "tipply_username": ""
         }
         self.is_running = False
-        self.sio = None
+        self.sse_response = None
         self.processed_tips = set()
         self.tray_icon = None
         self.avatar_img = None
@@ -110,9 +109,6 @@ class TipplyBridgeApp:
         self.logger = logging.getLogger("TipplyBridge")
         self.logger.propagate = False
         self.logger.setLevel(logging.INFO)
-
-        logging.getLogger('socketio').setLevel(logging.ERROR)
-        logging.getLogger('engineio').setLevel(logging.ERROR)
 
         queue_handler = QueueHandler(self.log_queue)
         queue_handler.setFormatter(logging.Formatter('%(asctime)s | %(message)s', datefmt='%H:%M:%S'))
@@ -202,8 +198,8 @@ class TipplyBridgeApp:
 
     def quit_app_entirely(self):
         self.is_running = False
-        if self.sio:
-            try: self.sio.disconnect()
+        if self.sse_response:
+            try: self.sse_response.close()
             except Exception: pass
         if self.tray_icon:
             try: self.tray_icon.stop()
@@ -522,12 +518,12 @@ class TipplyBridgeApp:
 
         lbl_version = ctk.CTkLabel(
             top_right_box,
-            text="v1.1",
+            text="v1.2.0-beta",
             font=(FONT_NAME, 13, "bold"),
             text_color="#94a3b8",
             fg_color="#1a1d24",
             corner_radius=8,
-            width=50,
+            width=92,
             height=28
         )
         lbl_version.pack(side="left", padx=(0, 8))
@@ -894,9 +890,57 @@ class TipplyBridgeApp:
         else:
             self.logger.info("Zatrzymywanie mostka...")
             self.is_running = False
-            if self.sio:
-                try: self.sio.disconnect()
+            if self.sse_response:
+                try: self.sse_response.close()
                 except Exception: pass
+
+    def _handle_tipply_alert(self, data):
+        try:
+            tip_id = data.get('payment_id') or data.get('id')
+            nick = data.get('nickname', 'Widz')
+            amount_pln = float(data.get('amount', 0)) / 100.0
+            message = data.get('message', '')
+
+            if tip_id and tip_id in self.processed_tips:
+                return
+
+            if amount_pln > 0:
+                self.logger.info(f"🔔 DONEJT: {nick} - {amount_pln:.2f} PLN")
+
+                # 1. Próba pobrania prawdziwego maila z Tipply (NAJWYŻSZY PRIORYTET z pętlą retry)
+                real_email = None
+                auth_token = self.config.get("tipply_auth_token")
+                if auth_token:
+                    real_email = tipply_auth.fetch_real_email_from_tipply(
+                        auth_token,
+                        tip_id=tip_id,
+                        payment_id=data.get('payment_id'),
+                        nickname=nick,
+                        amount_pln=amount_pln,
+                        max_attempts=5
+                    )
+
+                # 2. Wybór adresu e-mail (prawdziwy lub awaryjny)
+                if real_email:
+                    self.logger.info("📧 Pobrano dane widza z Tipply")
+                    final_email = real_email
+                elif auth_token:
+                    clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or 'widz'
+                    safe_id = str(tip_id or 'anon')[:8]
+                    final_email = f"{clean_nick}_{safe_id}@tipply.pl"
+                    self.logger.warning("⚠️ Nie odnaleziono wpłaty w historii Tipply (alert testowy?) – użyto adresu zastępczego")
+                else:
+                    clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or 'widz'
+                    safe_id = str(tip_id or 'anon')[:8]
+                    final_email = f"{clean_nick}_{safe_id}@tipply.pl"
+                    self.logger.info("ℹ️ Tryb widgetu (brak sesji Tipply) – wygenerowano bezpieczny adres zastępczy")
+
+                # 3. Wysłanie do StreamElements
+                self.send_to_streamelements(nick, amount_pln, message, final_email, tip_id)
+                if tip_id:
+                    self.processed_tips.add(tip_id)
+        except Exception as ex:
+            self.logger.error(f"🔥 Błąd przetwarzania donejta: {ex}")
 
     def run_bridge(self):
         tipply_id = self.config.get("tipply_token")
@@ -905,77 +949,89 @@ class TipplyBridgeApp:
             self.update_status(False)
             return
 
-        namespace = f"/{tipply_id}"
+        ticket_url = f"https://tipply.pl/api/widget/{tipply_id}/stream-ticket"
+        base_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Origin": "https://widgets.tipply.pl",
+            "Referer": "https://widgets.tipply.pl/",
+        }
+
         self.update_status(True)
 
         while self.is_running:
             try:
-                self.sio = socketio.Client(logger=False, engineio_logger=False, reconnection=True, reconnection_delay=3)
+                # 1. Pobierz jednorazowy ticket SSE z Tipply API
+                r_ticket = requests.post(
+                    ticket_url,
+                    headers={**base_headers, "Accept": "application/json", "Content-Type": "application/json"},
+                    timeout=10
+                )
+                if r_ticket.status_code == 404:
+                    self.logger.error("❌ Nieprawidłowy lub unieważniony identyfikator widżetu Tipply (404).")
+                    self.is_running = False
+                    break
+                r_ticket.raise_for_status()
+                ticket = r_ticket.json().get("ticket")
+                if not ticket:
+                    raise ValueError("Brak pola 'ticket' w odpowiedzi Tipply")
 
-                @self.sio.event(namespace=namespace)
-                def connect():
-                    self.logger.info("🌐 Połączono z serwerem alertów Tipply!")
+                # 2. Otwórz strumień SSE na events.tipply.pl
+                stream_url = f"https://events.tipply.pl/stream?ticket={ticket}&alerts=1"
+                resp = requests.get(
+                    stream_url,
+                    headers={**base_headers, "Accept": "text/event-stream", "Cache-Control": "no-cache"},
+                    stream=True,
+                    timeout=(10, 90)
+                )
+                resp.raise_for_status()
+                self.sse_response = resp
+                self.logger.info("🌐 Połączono z serwerem alertów Tipply!")
 
-                @self.sio.event(namespace=namespace)
-                def disconnect():
-                    if self.is_running:
-                        self.logger.warning("⚠️ Rozłączono z Tipply. Próba ponownego połączenia...")
+                event_type = None
+                data_lines = []
 
-                @self.sio.on('alert', namespace=namespace)
-                def on_alert(data):
-                    try:
-                        tip_id = data.get('payment_id') or data.get('id')
-                        nick = data.get('nickname', 'Widz')
-                        amount_pln = float(data.get('amount', 0)) / 100.0
-                        message = data.get('message', '')
+                for raw_line in resp.iter_lines(decode_unicode=True):
+                    if not self.is_running:
+                        break
+                    if raw_line is None:
+                        continue
+                    line = raw_line.rstrip('\r')
 
-                        if tip_id in self.processed_tips:
-                            return
+                    if line == "":
+                        if event_type == "alert" and data_lines:
+                            payload_str = "\n".join(data_lines)
+                            try:
+                                payload = json.loads(payload_str)
+                                threading.Thread(
+                                    target=self._handle_tipply_alert,
+                                    args=(payload,),
+                                    daemon=True
+                                ).start()
+                            except Exception as ex:
+                                self.logger.error(f"🔥 Błąd parsowania alertu JSON: {ex}")
+                        event_type = None
+                        data_lines = []
+                    elif line.startswith(":"):
+                        continue
+                    elif line.startswith("event:"):
+                        event_type = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip())
 
-                        if amount_pln > 0:
-                            self.logger.info(f"🔔 DONEJT: {nick} - {amount_pln:.2f} PLN")
+                if self.is_running:
+                    self.logger.warning("⚠️ Rozłączono z Tipply. Próba ponownego połączenia...")
 
-                            # 1. Próba pobrania prawdziwego maila z Tipply (NAJWYŻSZY PRIORYTET z pętlą retry)
-                            real_email = None
-                            auth_token = self.config.get("tipply_auth_token")
-                            if auth_token:
-                                real_email = tipply_auth.fetch_real_email_from_tipply(
-                                    auth_token,
-                                    tip_id=tip_id,
-                                    payment_id=data.get('payment_id'),
-                                    nickname=nick,
-                                    amount_pln=amount_pln,
-                                    max_attempts=5
-                                )
-
-                            # 2. Wybór adresu e-mail (prawdziwy lub awaryjny)
-                            if real_email:
-                                self.logger.info("📧 Pobrano dane widza z Tipply")
-                                final_email = real_email
-                            elif auth_token:
-                                clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or 'widz'
-                                safe_id = str(tip_id or 'anon')[:8]
-                                final_email = f"{clean_nick}_{safe_id}@tipply.pl"
-                                self.logger.warning("⚠️ Nie odnaleziono wpłaty w historii Tipply (alert testowy?) – użyto adresu zastępczego")
-                            else:
-                                clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or 'widz'
-                                safe_id = str(tip_id or 'anon')[:8]
-                                final_email = f"{clean_nick}_{safe_id}@tipply.pl"
-                                self.logger.info("ℹ️ Tryb widgetu (brak sesji Tipply) – wygenerowano bezpieczny adres zastępczy")
-
-                            # 3. Wysłanie do StreamElements
-                            self.send_to_streamelements(nick, amount_pln, message, final_email, tip_id)
-                            self.processed_tips.add(tip_id)
-                    except Exception as ex:
-                        self.logger.error(f"🔥 Błąd przetwarzania donejta: {ex}")
-
-                self.sio.connect("https://alert-ws.tipply.pl", namespaces=[namespace], transports=['websocket', 'polling'])
-                self.sio.wait()
-
-            except Exception as e:
+            except Exception:
                 if not self.is_running:
                     break
                 self.logger.warning("⚠️ Błąd sieci Tipply. Ponawianie połączenia za 5s...")
+            finally:
+                if self.sse_response:
+                    try: self.sse_response.close()
+                    except Exception: pass
+                    self.sse_response = None
+
+            if self.is_running:
                 time.sleep(5)
 
         self.update_status(False)
