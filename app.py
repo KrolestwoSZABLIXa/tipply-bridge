@@ -3,7 +3,6 @@ import threading
 import queue
 import requests
 import logging
-import socketio
 import json
 import os
 import platform
@@ -24,8 +23,12 @@ import tipply_auth
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
+WIDGET_HOST = "https://widgets.tipply.pl"
+EVENTS_HOST = "https://events.tipply.pl"
+API_TICKET = "https://tipply.pl/api/widget/{wid}/stream-ticket"
+
+
 def init_custom_fonts():
-    """Dynamiczne ładowanie czcionki DM Sans w systemie Windows"""
     candidates = [
         os.path.join(getattr(sys, '_MEIPASS', ''), "assets", "DMSans.ttf"),
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "DMSans.ttf"),
@@ -40,15 +43,16 @@ def init_custom_fonts():
                 pass
     return "Segoe UI"
 
+
 FONT_NAME = init_custom_fonts()
-# Zwiększone, czytelne czcionki (DM Sans)
 APP_FONT = (FONT_NAME, 14.5)
 APP_FONT_BOLD = (FONT_NAME, 14.5, "bold")
 APP_FONT_HEADER = (FONT_NAME, 22, "bold")
 APP_FONT_TITLE = (FONT_NAME, 16, "bold")
-APP_FONT_MAIN_HEADER = (FONT_NAME, 19, "bold")
 APP_FONT_SMALL = (FONT_NAME, 12.5)
 APP_FONT_LOG = (FONT_NAME, 14)
+APP_FONT_MONO = ("Consolas", 12)
+
 
 def get_safe_config_path():
     if platform.system() == "Windows":
@@ -59,7 +63,24 @@ def get_safe_config_path():
     os.makedirs(app_dir, exist_ok=True)
     return os.path.join(app_dir, "config.json")
 
+
 CONFIG_FILE = get_safe_config_path()
+
+
+def parse_widget_id(raw):
+    """Wyciąga ID widgetu z linku widgets.tipply.pl/.../{TYPE}/{id}/{templateId} albo z samego ID."""
+    if not raw:
+        return ""
+    raw = raw.strip()
+    if "://" not in raw:
+        return raw.split("?")[0].split("#")[0].strip().strip("/")
+
+    path = raw.split("?")[0].split("#")[0]
+    parts = [p for p in path.split("://", 1)[-1].split("/")[1:] if p]
+    if len(parts) >= 2:
+        return parts[1]
+    return parts[0] if parts else ""
+
 
 class QueueHandler(logging.Handler):
     def __init__(self, log_queue):
@@ -69,12 +90,12 @@ class QueueHandler(logging.Handler):
     def emit(self, record):
         self.log_queue.put(self.format(record))
 
+
 class TipplyBridgeApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Tipply Bridge by SZABLIX")
-        
-        # Inteligentne wczytywanie ikony
+
         try:
             if hasattr(sys, '_MEIPASS'):
                 ikona_path = os.path.join(sys._MEIPASS, "logo.ico")
@@ -84,39 +105,46 @@ class TipplyBridgeApp:
         except Exception:
             pass
 
-        self.root.geometry("760x520")
+        self.root.geometry("760x600")
         self.root.resizable(False, False)
         self.root.configure(fg_color="#12141a")
-
-        # Obsługa inteligentnego zamykania
         self.root.protocol('WM_DELETE_WINDOW', self.on_closing)
 
         self.config = {
             "se_jwt": "",
             "se_channel_id": "",
-            "tipply_token": "",
+            "tipply_widget_id": "",
+            "tipply_user_id": "",
             "tipply_auth_token": "",
-            "tipply_username": ""
+            "tipply_username": "",
+            "auto_refresh": True
         }
         self.is_running = False
-        self.sio = None
+        self.stop_event = threading.Event()
+        self.worker = None
+        self._active_resp = None
         self.processed_tips = set()
+        self.email_cache = {}
         self.tray_icon = None
         self.avatar_img = None
         self.github_icon = self.load_github_icon()
 
-        # Izolowane logi
         self.log_queue = queue.Queue()
         self.logger = logging.getLogger("TipplyBridge")
         self.logger.propagate = False
         self.logger.setLevel(logging.INFO)
 
-        logging.getLogger('socketio').setLevel(logging.ERROR)
-        logging.getLogger('engineio').setLevel(logging.ERROR)
+        logging.getLogger('urllib3').setLevel(logging.ERROR)
 
         queue_handler = QueueHandler(self.log_queue)
         queue_handler.setFormatter(logging.Formatter('%(asctime)s | %(message)s', datefmt='%H:%M:%S'))
         self.logger.addHandler(queue_handler)
+
+        self.session = tipply_auth.TipplySession(
+            state_cb=self._session_state,
+            token_cb=self._session_token,
+            allow_cdp=True
+        )
 
         self.build_wizard_screen()
         self.build_main_screen()
@@ -130,6 +158,69 @@ class TipplyBridgeApp:
 
         self.root.after(100, self.poll_log_queue)
 
+    # --- SESJA ---
+    def _session_state(self, kind, text):
+        self.logger.info(text)
+
+    def _session_token(self, token, source):
+        if token and self.config.get("tipply_auth_token") != token:
+            self.config["tipply_auth_token"] = token
+            self.save_config()
+
+    def refresh_session_now(self, allow_cdp=True, status_cb=None):
+        def work():
+            ok, msg, source = self.session.refresh(force=True, allow_cdp=allow_cdp)
+            if status_cb:
+                self.root.after(0, lambda: status_cb(ok, msg))
+            if ok:
+                self.root.after(0, lambda: self.adopt_token(self.session.token, source or "przeglądarka"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def render_diag(self, textbox):
+        """Uruchamia diagnostykę źródeł i wypisuje wynik do podanego pola."""
+        def work():
+            rows = self.session.diagnose(allow_cdp=True)
+            lines = []
+            marks = {"ok": "✅", "warn": "⚠️", "fail": "❌", "skip": "⏭"}
+            for row in rows:
+                lines.append(f"{marks.get(row['state'], '•')} {row['source']}: {row['detail']}")
+            lines.append("")
+            lines.append(f"Transport: {tipply_auth.transport_name()}")
+            lines.append(f"Przeglądarki: {', '.join(tipply_auth.browser_running()) or 'brak'}")
+            self.root.after(0, lambda: self._set_diag(textbox, "\n".join(lines)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _set_diag(self, textbox, text):
+        if textbox is None:
+            return
+        textbox.configure(state="normal")
+        textbox.delete("1.0", "end")
+        textbox.insert("1.0", text)
+        textbox.configure(state="disabled")
+
+    # --- SIEC ---
+    def widget_headers(self, with_auth=True):
+        headers = {
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Origin": WIDGET_HOST,
+            "Referer": WIDGET_HOST + "/",
+        }
+        token = self.config.get("tipply_auth_token")
+        if with_auth and token:
+            headers["Cookie"] = f"auth_token={token.strip()}"
+        return headers
+
+    def request_ticket(self, widget_id, timeout=10):
+        r = requests.post(API_TICKET.format(wid=widget_id), headers=self.widget_headers(), timeout=timeout)
+        if r.status_code != 200:
+            return None
+        try:
+            return (r.json() or {}).get("ticket")
+        except Exception:
+            return None
+
     def load_github_icon(self):
         candidates = [
             os.path.join(getattr(sys, '_MEIPASS', ''), "assets", "github.png"),
@@ -139,8 +230,7 @@ class TipplyBridgeApp:
         for p in candidates:
             if p and os.path.exists(p):
                 try:
-                    img = Image.open(p)
-                    return ctk.CTkImage(img, size=(16, 16))
+                    return ctk.CTkImage(Image.open(p), size=(16, 16))
                 except Exception:
                     pass
         return None
@@ -152,7 +242,6 @@ class TipplyBridgeApp:
             pass
 
     def download_and_crop_avatar(self, username="Gość", avatar_url=None, size=(38, 38)):
-        """Pobiera i przycina okrągły awatar jako PIL Image (wątkobezpieczne)"""
         cache_path = os.path.join(os.path.dirname(CONFIG_FILE), "avatar.png")
         if avatar_url:
             try:
@@ -178,7 +267,6 @@ class TipplyBridgeApp:
             except Exception:
                 pass
 
-        # Generowany inicjał z antyaliasingiem
         scale = 4
         img = Image.new("RGBA", (size[0] * scale, size[1] * scale), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
@@ -189,11 +277,9 @@ class TipplyBridgeApp:
         return img.resize(size, Image.Resampling.LANCZOS)
 
     def get_avatar_image(self, username="Gość", avatar_url=None, size=(38, 38)):
-        pil_img = self.download_and_crop_avatar(username, avatar_url, size)
-        return ctk.CTkImage(pil_img, size=size)
+        return ctk.CTkImage(self.download_and_crop_avatar(username, avatar_url, size), size=size)
 
     def on_closing(self):
-        """Reakcja na przycisk X – minimalizacja do traya podczas pracy"""
         if self.is_running:
             self.logger.info("Aplikacja działa w tle...")
             self.hide_window()
@@ -202,14 +288,60 @@ class TipplyBridgeApp:
 
     def quit_app_entirely(self):
         self.is_running = False
-        if self.sio:
-            try: self.sio.disconnect()
-            except Exception: pass
+        self.stop_event.set()
+        self._close_active_resp()
+        try:
+            self.session.stop()
+        except Exception:
+            pass
         if self.tray_icon:
-            try: self.tray_icon.stop()
-            except Exception: pass
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
         self.root.destroy()
         os._exit(0)
+
+    # --- SESJA ---
+    def adopt_token(self, token, source):
+        if not token:
+            return
+        self.config["tipply_auth_token"] = token
+        self.logger.info(f"📧 Sesja Tipply z: {source}")
+
+        prof = tipply_auth.get_tipply_user_profile(token) or {}
+        if prof.get("username"):
+            self.config["tipply_username"] = prof["username"]
+        if prof.get("id"):
+            self.config["tipply_user_id"] = str(prof["id"])
+        if prof.get("username") or prof.get("google_avatar_url"):
+            self.get_avatar_image(prof.get("username", "Gość"), prof.get("google_avatar_url"))
+
+        self.save_config()
+        self.update_user_profile_display()
+
+    def run_session_scan(self, allow_cdp, status_cb, done_cb, diag_box=None):
+        """Skanuje ciasteczka i clearance, opcjonalnie przez CDP. Woła done_cb(ok, komunikat)."""
+        def work():
+            if diag_box is not None:
+                self.render_diag(diag_box)
+
+            if allow_cdp and tipply_auth.browser_running() and not tipply_auth.cdp_available():
+                status_cb("Przełączam przeglądarkę w tryb DevTools…", "#f59e0b")
+                started = tipply_auth.relaunch_with_cdp()
+                if not started:
+                    status_cb("Nie udało się otworzyć portu debugowania — zamknij przeglądarkę ręcznie.",
+                              "#f59e0b")
+
+            ok, msg, source = self.session.refresh(force=True, allow_cdp=allow_cdp)
+
+            if ok:
+                token = self.session.token
+                self.root.after(0, lambda: self.adopt_token(token, source or "przeglądarka"))
+                done_cb(True, f"✅ Sesja aktywna ({source}) — e-maile będą prawdziwe.")
+            else:
+                done_cb(False, msg)
+        threading.Thread(target=work, daemon=True).start()
 
     # --- KONFIGURACJA ---
     def load_config(self):
@@ -217,11 +349,18 @@ class TipplyBridgeApp:
             try:
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    self.config.update(data)
-                    if (self.config.get("se_jwt") and
+
+                legacy = data.pop("tipply_token", "")
+                if legacy and not data.get("tipply_widget_id"):
+                    data["tipply_widget_id"] = parse_widget_id(legacy)
+
+                self.config.update({k: v for k, v in data.items() if k in self.config})
+                if self.config.get("tipply_auth_token"):
+                    self.session.adopt(self.config["tipply_auth_token"], "konfiguracja")
+                if (self.config.get("se_jwt") and
                         self.config.get("se_channel_id") and
-                        self.config.get("tipply_token")):
-                        return True
+                        self.config.get("tipply_widget_id")):
+                    return True
             except Exception as e:
                 self.logger.warning(f"Błąd odczytu konfiguracji: {e}")
         return False
@@ -234,66 +373,74 @@ class TipplyBridgeApp:
             self.logger.error(f"Błąd zapisu konfiguracji: {e}")
 
     def extract_tipply_token(self, raw_input):
-        raw_input = raw_input.strip()
-        if "tipply.pl" in raw_input or "/" in raw_input:
-            return raw_input.rstrip('/').split('/')[-1]
-        return raw_input
+        return parse_widget_id(raw_input)
 
     # --- KREATOR I EKRANY ---
     def build_wizard_screen(self):
         self.wizard_frame = ctk.CTkFrame(self.root, fg_color="#12141a")
         self.wizard_step = 0
+        self.wizard_auto_var = ctk.BooleanVar(value=bool(self.config.get("auto_refresh", True)))
 
         self.wizard_title = ctk.CTkLabel(self.wizard_frame, text="Witaj w Tipply Bridge!", font=APP_FONT_HEADER, text_color="#f8fafc")
-        self.wizard_title.pack(pady=(25, 12))
+        self.wizard_title.pack(pady=(22, 10))
 
         self.wizard_desc = ctk.CTkLabel(self.wizard_frame, text="", font=APP_FONT, justify="center", wraplength=580, text_color="#94a3b8")
-        self.wizard_desc.pack(fill="x", padx=40, pady=(0, 15))
+        self.wizard_desc.pack(fill="x", padx=40, pady=(0, 12))
 
         self.wizard_content_frame = ctk.CTkFrame(self.wizard_frame, fg_color="transparent")
         self.wizard_content_frame.pack(fill="both", expand=True, padx=40)
 
         self.wizard_entry = ctk.CTkEntry(
-            self.wizard_content_frame, width=520, height=44, font=APP_FONT,
+            self.wizard_content_frame, width=520, height=42, font=APP_FONT,
             fg_color="#1a1d24", border_color="#2b303c", border_width=1
         )
 
-        # Kontrolki kroku 3 (Tipply)
-        self.wizard_auto_btn = ctk.CTkButton(
-            self.wizard_content_frame,
-            text="🔍 Pobierz automatycznie z przeglądarki",
-            font=APP_FONT_BOLD,
-            height=48,
-            width=360,
-            fg_color="#10b981",
-            hover_color="#059669",
-            command=self.wizard_detect_tipply
+        self.wizard_scan_btn = ctk.CTkButton(
+            self.wizard_content_frame, text="🔎 Skanuj ciasteczka przeglądarek",
+            font=APP_FONT_BOLD, height=38, width=520,
+            fg_color="#10b981", hover_color="#059669",
+            command=lambda: self.wizard_session(False)
+        )
+        self.wizard_cdp_btn = ctk.CTkButton(
+            self.wizard_content_frame, text="🌐 Tryb DevTools (restart przeglądarki)",
+            font=APP_FONT_BOLD, height=38, width=520,
+            fg_color="#334155", hover_color="#475569",
+            command=lambda: self.wizard_session(True)
         )
         self.wizard_auto_status = ctk.CTkLabel(
+            self.wizard_content_frame, text="", font=APP_FONT_SMALL, wraplength=520
+        )
+        self.wizard_auth_entry = ctk.CTkEntry(
+            self.wizard_content_frame, width=520, height=36, font=APP_FONT_SMALL,
+            fg_color="#1a1d24", border_color="#2b303c", border_width=1,
+            placeholder_text="…albo wklej auth_token ręcznie (opcjonalnie)"
+        )
+        self.wizard_auto_toggle = ctk.CTkCheckBox(
             self.wizard_content_frame,
-            text="",
-            font=APP_FONT_SMALL,
-            wraplength=520
+            text="Automatyczne odświeżanie sesji i Cloudflare w tle",
+            font=APP_FONT_SMALL, variable=self.wizard_auto_var,
+            checkbox_width=18, checkbox_height=18, border_width=2,
+            fg_color="#3b82f6", hover_color="#2563eb",
+            command=self._save_auto_refresh
+        )
+        self.wizard_diag = ctk.CTkTextbox(
+            self.wizard_content_frame, height=86, width=520, font=APP_FONT_MONO,
+            fg_color="#0f1116", border_width=1, border_color="#242833", corner_radius=10,
+            state="disabled", wrap="word"
         )
         self.wizard_divider_label = ctk.CTkLabel(
-            self.wizard_content_frame,
-            text="── LUB UŻYJ SAMEGO WIDŻETU (BEZ MAILI) ──",
-            font=APP_FONT_SMALL,
-            text_color="#64748b"
+            self.wizard_content_frame, text="── LINK DO WIDŻETU ALERTÓW (WYMAGANY) ──",
+            font=APP_FONT_SMALL, text_color="#64748b"
         )
         self.wizard_widget_btn = ctk.CTkButton(
-            self.wizard_content_frame,
-            text="🔗 Chcę użyć linku widgetu",
-            font=APP_FONT_BOLD,
-            height=38,
-            width=230,
-            fg_color="#334155",
-            hover_color="#475569",
+            self.wizard_content_frame, text="🔗 Sprawdź link i zapisz",
+            font=APP_FONT_BOLD, height=38, width=230,
+            fg_color="#3b82f6", hover_color="#2563eb",
             command=self.confirm_use_widget_link
         )
 
         btn_frame = ctk.CTkFrame(self.wizard_frame, fg_color="transparent")
-        btn_frame.pack(fill="x", side="bottom", pady=25, padx=40)
+        btn_frame.pack(fill="x", side="bottom", pady=20, padx=40)
 
         self.btn_wiz_back = ctk.CTkButton(
             btn_frame, text="← Wstecz", font=APP_FONT, command=self.wizard_go_back,
@@ -323,7 +470,7 @@ class TipplyBridgeApp:
             )
             self.wizard_entry.delete(0, 'end')
             self.wizard_entry.insert(0, self.config.get("se_jwt", ""))
-            self.wizard_entry.pack(pady=20)
+            self.wizard_entry.pack(pady=18)
             self.btn_wiz_back.configure(state="disabled")
             self.btn_wiz_next.configure(text="Dalej →")
 
@@ -334,24 +481,33 @@ class TipplyBridgeApp:
             )
             self.wizard_entry.delete(0, 'end')
             self.wizard_entry.insert(0, self.config.get("se_channel_id", ""))
-            self.wizard_entry.pack(pady=20)
+            self.wizard_entry.pack(pady=18)
             self.btn_wiz_back.configure(state="normal")
             self.btn_wiz_next.configure(text="Dalej →")
 
         elif self.wizard_step == 2:
             self.wizard_title.configure(text="Krok 3/3: Połącz z Tipply")
             self.wizard_desc.configure(
-                text="Możesz połączyć konto 1 kliknięciem z przeglądarki (zalecane – z e-mailami)\nLUB wkleić link do widżetu (tryb prosty z mailami zastępczymi):"
+                text="Sesja daje prawdziwe e-maile widzów w StreamElements. Zaloguj się najpierw na tipply.pl w przeglądarce.\n\n"
+                     "Potem wklej link do widżetu alertów (TIP_ALERT) z konfiguratora Tipply."
             )
-            self.wizard_auto_btn.pack(pady=(5, 5))
-            self.wizard_auto_status.pack(pady=(0, 10))
+            self.wizard_scan_btn.pack(pady=(2, 4))
+            self.wizard_cdp_btn.pack(pady=(0, 4))
+            self.wizard_auto_status.pack(pady=(0, 6))
+            self.wizard_auth_entry.delete(0, 'end')
+            self.wizard_auth_entry.insert(0, self.config.get("tipply_auth_token", ""))
+            self.wizard_auth_entry.pack(pady=(0, 6))
 
-            self.wizard_divider_label.pack(pady=(5, 5))
+            self.wizard_auto_toggle.pack(pady=(0, 8))
+            self.wizard_diag.pack(pady=(0, 8))
+            self.render_diag(self.wizard_diag)
+
+            self.wizard_divider_label.pack(pady=(2, 4))
             self.wizard_entry.delete(0, 'end')
-            self.wizard_entry.insert(0, self.config.get("tipply_token", ""))
-            self.wizard_entry.pack(pady=(0, 8))
+            self.wizard_entry.insert(0, self.config.get("tipply_widget_id", ""))
+            self.wizard_entry.pack(pady=(0, 6))
 
-            self.wizard_widget_btn.pack(pady=(0, 10))
+            self.wizard_widget_btn.pack(pady=(0, 6))
 
             self.btn_wiz_back.configure(state="normal")
             self.btn_wiz_next.configure(text="Zakończ konfigurację")
@@ -364,124 +520,83 @@ class TipplyBridgeApp:
             self.btn_wiz_back.configure(state="normal")
             self.btn_wiz_next.configure(text="ZACZYNAMY! 🚀")
 
-    def wizard_detect_tipply(self):
-        self.wizard_auto_status.configure(text="⏳ Przeszukiwanie przeglądarek...", text_color="#f1c40f")
-        self.root.update_idletasks()
+    def _save_auto_refresh(self):
+        self.config["auto_refresh"] = bool(self.wizard_auto_var.get())
+        self.save_config()
 
-        token = tipply_auth.find_tipply_auth_token_in_browsers()
-        if not token:
-            self.wizard_auto_status.configure(
-                text="❌ Nie znaleziono sesji w przeglądarce. Zaloguj się na tipply.pl i spróbuj ponownie.",
-                text_color="#ef4444"
-            )
-            return
-
-        prof = tipply_auth.get_tipply_user_profile(token)
-        if prof and isinstance(prof, dict):
-            user_id = prof.get("id")
-            username = prof.get("username", "Użytkownik")
-            self.config["tipply_auth_token"] = token
-            self.config["tipply_username"] = username
-            if user_id:
-                self.config["tipply_token"] = str(user_id)
-                self.wizard_entry.delete(0, 'end')
-                self.wizard_entry.insert(0, str(user_id))
-
-            # Pobranie i zapis awatara
-            avatar_url = prof.get("google_avatar_url")
-            self.get_avatar_image(username, avatar_url)
-
-            self.wizard_auto_status.configure(
-                text=f"✅ Połączono pomyślnie z kontem: {username}!",
-                text_color="#10b981"
-            )
-        else:
-            self.config["tipply_auth_token"] = token
-            self.wizard_auto_status.configure(
-                text=f"⚠️ Znaleziono token, lecz sesja wygasła. Zaloguj się ponownie na tipply.pl.",
-                text_color="#f59e0b"
-            )
+    def wizard_session(self, allow_cdp):
+        self.wizard_auto_status.configure(text="⏳ Szukam sesji Tipply...", text_color="#f1c40f")
+        self.run_session_scan(
+            allow_cdp,
+            lambda txt, color: self.wizard_auto_status.configure(text=txt, text_color=color),
+            lambda ok, txt: self.wizard_auto_status.configure(
+                text=txt, text_color="#10b981" if ok else "#f59e0b"
+            ),
+            diag_box=self.wizard_diag,
+        )
 
     def confirm_use_widget_link(self):
-        """Modal potwierdzający chęć użycia tylko linku widżetu (bez pobierania maili)"""
         val = self.wizard_entry.get().strip()
-        if not val:
+        wid = parse_widget_id(val)
+        if not wid:
             self.wizard_auto_status.configure(
-                text="❌ Wklej najpierw link widżetu lub token w powyższe pole!",
+                text="❌ Wklej link do widżetu alertów (TIP_ALERT).", text_color="#ef4444"
+            )
+            return
+
+        self.wizard_auto_status.configure(text="⏳ Sprawdzam link widgetu...", text_color="#f1c40f")
+        self.root.update_idletasks()
+
+        try:
+            ticket = self.request_ticket(wid)
+        except Exception:
+            ticket = None
+
+        if not ticket:
+            self.wizard_auto_status.configure(
+                text="❌ Link nie działa. Skopiuj świeży link z konfiguratora Tipply (linki rotują).",
                 text_color="#ef4444"
             )
             return
 
-        dialog = ctk.CTkToplevel(self.root)
-        dialog.title("Potwierdzenie trybu widgetu")
-        dialog.geometry("480x290")
-        dialog.resizable(False, False)
-        dialog.configure(fg_color="#16181f")
-        dialog.transient(self.root)
-        dialog.grab_set()
-
-        self.root.update_idletasks()
-        x = self.root.winfo_x() + (self.root.winfo_width() - 480) // 2
-        y = self.root.winfo_y() + (self.root.winfo_height() - 290) // 2
-        dialog.geometry(f"+{x}+{y}")
-
-        ctk.CTkLabel(dialog, text="⚠️ Uwaga: Tryb bez e-maili", font=APP_FONT_HEADER, text_color="#f59e0b").pack(pady=(25, 10))
-
-        msg = (
-            "W trybie samego linku widgetu program NIE będzie pobierał\n"
-            "prawdziwych adresów e-mail z Tipply.\n\n"
-            "Do przekazywania wpłat do StreamElements zostaną użyte\n"
-            "bezpieczne adresy zastępcze (np. widz_nick@tipply.pl).\n\n"
-            "Czy na pewno chcesz kontynuować?"
-        )
-        ctk.CTkLabel(dialog, text=msg, font=APP_FONT, justify="center", text_color="#cbd5e1").pack(padx=20, pady=5)
-
-        btn_box = ctk.CTkFrame(dialog, fg_color="transparent")
-        btn_box.pack(side="bottom", pady=25)
-
-        def on_confirm():
-            dialog.destroy()
-            token = self.extract_tipply_token(val)
-            self.config["tipply_token"] = token
-            self.config["tipply_auth_token"] = ""
+        self.config["tipply_widget_id"] = wid
+        if not self.config.get("tipply_username"):
             self.config["tipply_username"] = "Gość"
-            self.wizard_step = 3
-            self.update_wizard_ui()
-
-        ctk.CTkButton(
-            btn_box, text="Wróć", font=APP_FONT, width=120,
-            fg_color="#334155", hover_color="#475569", command=dialog.destroy
-        ).pack(side="left", padx=10)
-
-        ctk.CTkButton(
-            btn_box, text="Tak, użyj widgetu", font=APP_FONT_BOLD, width=160,
-            fg_color="#3b82f6", hover_color="#2563eb", command=on_confirm
-        ).pack(side="right", padx=10)
+        self.wizard_auto_status.configure(text="✅ Link działa i został zapisany.", text_color="#10b981")
+        self.wizard_step = 3
+        self.update_wizard_ui()
 
     def wizard_go_next(self):
         val = self.wizard_entry.get().strip()
         if self.wizard_step == 0:
-            if not val: return
+            if not val:
+                return
             self.config["se_jwt"] = val.replace("Bearer", "").strip()
         elif self.wizard_step == 1:
-            if not val: return
+            if not val:
+                return
             self.config["se_channel_id"] = val
         elif self.wizard_step == 2:
-            if not self.config.get("tipply_token"):
+            if not self.config.get("tipply_widget_id"):
                 if val:
                     self.confirm_use_widget_link()
                     return
-                else:
-                    self.wizard_auto_status.configure(
-                        text="❌ Wybierz jedną z metod powyżej, aby połączyć Tipply.",
-                        text_color="#ef4444"
-                    )
-                    return
+                self.wizard_auto_status.configure(
+                    text="❌ Link do widżetu jest wymagany.", text_color="#ef4444"
+                )
+                return
 
         if self.wizard_step < 3:
             self.wizard_step += 1
             self.update_wizard_ui()
         else:
+            manual = self.wizard_auth_entry.get().strip()
+            if manual and manual != self.config.get("tipply_auth_token"):
+                if self.session.adopt(manual, "ręcznie"):
+                    self.adopt_token(manual, "ręcznie")
+                else:
+                    self.config["tipply_auth_token"] = manual
+                    self.logger.warning("⚠️ auth_token nieaktywny — tryb adresów zastępczych.")
             self.save_config()
             self.update_user_profile_display()
             self.show_main()
@@ -498,61 +613,41 @@ class TipplyBridgeApp:
         header_frame = ctk.CTkFrame(self.main_frame, fg_color="transparent")
         header_frame.pack(fill="x", padx=25, pady=(18, 14))
 
-        # Zwiększony nagłówek programu: "Tipply Bridge" (Bold 700) + mniejsze "by SZABLIX"
         title_box = ctk.CTkFrame(header_frame, fg_color="transparent")
         title_box.pack(side="left")
 
         ctk.CTkLabel(
-            title_box,
-            text="Tipply Bridge",
-            font=ctk.CTkFont(family=FONT_NAME, size=21, weight="bold"),
-            text_color="#f8fafc"
+            title_box, text="Tipply Bridge",
+            font=ctk.CTkFont(family=FONT_NAME, size=21, weight="bold"), text_color="#f8fafc"
         ).pack(side="left")
 
         ctk.CTkLabel(
-            title_box,
-            text="by SZABLIX",
-            font=ctk.CTkFont(family=FONT_NAME, size=15, weight="bold"),
-            text_color="#94a3b8"
+            title_box, text="by SZABLIX",
+            font=ctk.CTkFont(family=FONT_NAME, size=15, weight="bold"), text_color="#94a3b8"
         ).pack(side="left", padx=(7, 0), pady=(4, 0))
 
-        # Prawy górny róg: Numer wersji v1.1 oraz logotyp GitHub i link do repozytorium
         top_right_box = ctk.CTkFrame(header_frame, fg_color="transparent")
         top_right_box.pack(side="right")
 
-        lbl_version = ctk.CTkLabel(
-            top_right_box,
-            text="v1.1",
-            font=(FONT_NAME, 13, "bold"),
-            text_color="#94a3b8",
-            fg_color="#1a1d24",
-            corner_radius=8,
-            width=50,
-            height=28
-        )
-        lbl_version.pack(side="left", padx=(0, 8))
+        ctk.CTkLabel(
+            top_right_box, text="v1.5",
+            font=(FONT_NAME, 13, "bold"), text_color="#94a3b8",
+            fg_color="#1a1d24", corner_radius=8, width=50, height=28
+        ).pack(side="left", padx=(0, 8))
 
-        btn_github = ctk.CTkButton(
+        ctk.CTkButton(
             top_right_box,
             text=" GitHub" if self.github_icon else "GitHub ↗",
-            image=self.github_icon,
-            compound="left",
-            font=(FONT_NAME, 13, "bold"),
-            text_color="#e2e8f0",
-            fg_color="#1a1d24",
-            hover_color="#282d38",
-            corner_radius=8,
-            height=28,
-            width=88,
-            cursor="hand2",
+            image=self.github_icon, compound="left",
+            font=(FONT_NAME, 13, "bold"), text_color="#e2e8f0",
+            fg_color="#1a1d24", hover_color="#282d38",
+            corner_radius=8, height=28, width=88, cursor="hand2",
             command=self.open_github_repo
-        )
-        btn_github.pack(side="left")
+        ).pack(side="left")
 
         content_frame = ctk.CTkFrame(self.main_frame, fg_color="transparent")
         content_frame.pack(fill="both", expand=True, padx=25, pady=(0, 22))
 
-        # LEWA KARTA
         self.left_card = ctk.CTkFrame(
             content_frame, width=250, corner_radius=18,
             fg_color="#1a1d24", border_width=1, border_color="#2a2e39"
@@ -560,21 +655,15 @@ class TipplyBridgeApp:
         self.left_card.pack(side="left", fill="y", padx=(0, 18))
         self.left_card.pack_propagate(False)
 
-        # Powiększony, wyrazisty przycisk START / STOP
         self.btn_toggle = ctk.CTkButton(
-            self.left_card,
-            text="⏻ START",
+            self.left_card, text="⏻ START",
             font=(FONT_NAME, 20, "bold"),
-            fg_color="#10b981",
-            hover_color="#059669",
-            corner_radius=14,
-            height=76,
-            width=210,
+            fg_color="#10b981", hover_color="#059669",
+            corner_radius=14, height=76, width=210,
             command=self.toggle_connection
         )
         self.btn_toggle.pack(pady=(45, 16), padx=20)
 
-        # Status
         self.status_box = ctk.CTkFrame(self.left_card, fg_color="transparent")
         self.status_box.pack(pady=(0, 20))
 
@@ -583,24 +672,17 @@ class TipplyBridgeApp:
         )
         self.lbl_status.pack()
 
-        # Dolny pasek: Profil (Awatar + Nick) + Koło zębate (Ustawienia)
         profile_container = ctk.CTkFrame(
-            self.left_card,
-            fg_color="#13151b",
-            corner_radius=12,
-            border_width=1,
-            border_color="#242833",
-            height=60
+            self.left_card, fg_color="#13151b", corner_radius=12,
+            border_width=1, border_color="#242833", height=60
         )
         profile_container.pack(side="bottom", fill="x", padx=12, pady=12)
         profile_container.pack_propagate(False)
 
-        # Awatar z Tipply lub wygenerowany
         self.avatar_img = self.get_avatar_image("Gość")
         self.lbl_avatar = ctk.CTkLabel(profile_container, text="", image=self.avatar_img)
         self.lbl_avatar.pack(side="left", padx=(10, 8))
 
-        # Nick i podtytuł
         user_text_frame = ctk.CTkFrame(profile_container, fg_color="transparent")
         user_text_frame.pack(side="left", fill="y", pady=8)
 
@@ -616,22 +698,14 @@ class TipplyBridgeApp:
         )
         self.lbl_user_sub.pack(anchor="w")
 
-        # Koło zębate
         self.btn_settings = ctk.CTkButton(
-            profile_container,
-            text="⚙",
-            font=(FONT_NAME, 16),
-            width=34,
-            height=34,
-            corner_radius=8,
-            fg_color="#1e222b",
-            hover_color="#2d3340",
-            text_color="#cbd5e1",
+            profile_container, text="⚙", font=(FONT_NAME, 16),
+            width=34, height=34, corner_radius=8,
+            fg_color="#1e222b", hover_color="#2d3340", text_color="#cbd5e1",
             command=self.show_settings
         )
         self.btn_settings.pack(side="right", padx=(0, 8))
 
-        # PRAWA KARTA
         self.right_card = ctk.CTkFrame(
             content_frame, corner_radius=18,
             fg_color="#1a1d24", border_width=1, border_color="#2a2e39"
@@ -642,20 +716,13 @@ class TipplyBridgeApp:
             self.right_card, text="Dziennik zdarzeń", font=APP_FONT_TITLE, text_color="#cbd5e1"
         ).pack(pady=(16, 10))
 
-        # Kontener na logi z powiększoną, czytelną czcionką
         self.log_text = ctk.CTkTextbox(
-            self.right_card,
-            state="disabled",
-            fg_color="#12141a",
-            border_width=1,
-            border_color="#232732",
-            corner_radius=14,
-            font=APP_FONT_LOG,
-            wrap="word"
+            self.right_card, state="disabled", fg_color="#12141a",
+            border_width=1, border_color="#232732", corner_radius=14,
+            font=APP_FONT_LOG, wrap="word"
         )
         self.log_text.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
-        # Tagi kolorystyczne bez opcji font (kompatybilne ze skalowaniem DPI)
         self.log_text.tag_config("time", foreground="#64748b")
         self.log_text.tag_config("sep", foreground="#334155")
         self.log_text.tag_config("normal", foreground="#e2e8f0")
@@ -668,11 +735,9 @@ class TipplyBridgeApp:
         self.log_text.tag_config("new_line", background="#1e293b")
 
     def update_user_profile_display(self):
-        """Pobiera i odświeża awatar z Tipply oraz nazwę użytkownika"""
         username = self.config.get("tipply_username")
         auth_token = self.config.get("tipply_auth_token")
 
-        # Jeśli awatar został wcześniej zapisany w pamięci podręcznej, załaduj go od razu
         cache_path = os.path.join(os.path.dirname(CONFIG_FILE), "avatar.png")
         if os.path.exists(cache_path) and username and username != "Gość":
             try:
@@ -683,12 +748,11 @@ class TipplyBridgeApp:
                 pass
 
         def fetch_bg():
-            prof = tipply_auth.get_tipply_user_profile(auth_token)
+            prof = self.session.profile() if auth_token else None
             if prof and isinstance(prof, dict):
                 name = prof.get("username", username or "Konto Tipply")
-                avatar_url = prof.get("google_avatar_url")
                 self.config["tipply_username"] = name
-                pil_img = self.download_and_crop_avatar(name, avatar_url)
+                pil_img = self.download_and_crop_avatar(name, prof.get("google_avatar_url"))
                 self.root.after(0, lambda: self._apply_profile_ui(name, True, pil_img))
             else:
                 pil_img = self.download_and_crop_avatar(username or "Gość")
@@ -697,8 +761,7 @@ class TipplyBridgeApp:
         if auth_token:
             threading.Thread(target=fetch_bg, daemon=True).start()
         else:
-            pil_img = self.download_and_crop_avatar("Gość")
-            self._apply_profile_ui(username or "Gość", False, pil_img)
+            self._apply_profile_ui(username or "Gość", False, self.download_and_crop_avatar("Gość"))
 
     def _apply_profile_ui(self, name, has_auth, pil_img=None):
         self.lbl_username.configure(text=name)
@@ -710,7 +773,8 @@ class TipplyBridgeApp:
     # --- EKRAN USTAWIEŃ ---
     def build_settings_screen(self):
         self.settings_frame = ctk.CTkFrame(self.root, fg_color="#12141a")
-        
+        self.settings_auto_var = ctk.BooleanVar(value=bool(self.config.get("auto_refresh", True)))
+
         top_bar = ctk.CTkFrame(self.settings_frame, fg_color="transparent")
         top_bar.pack(fill="x", padx=25, pady=(15, 10))
 
@@ -737,25 +801,51 @@ class TipplyBridgeApp:
         self.entry_channel = ctk.CTkEntry(form_frame, width=600, font=APP_FONT, fg_color="#12141a", border_color="#242833")
         self.entry_channel.pack(padx=25)
 
-        ctk.CTkLabel(form_frame, text="Tipply Token / ID Konta:", font=APP_FONT_BOLD).pack(anchor="w", padx=25, pady=(8, 2))
+        ctk.CTkLabel(form_frame, text="Link do widżetu alertów Tipply:", font=APP_FONT_BOLD).pack(anchor="w", padx=25, pady=(8, 2))
         self.entry_tipply = ctk.CTkEntry(form_frame, width=600, font=APP_FONT, fg_color="#12141a", border_color="#242833")
         self.entry_tipply.pack(padx=25)
 
-        auth_header_frame = ctk.CTkFrame(form_frame, fg_color="transparent")
-        auth_header_frame.pack(fill="x", padx=25, pady=(8, 2))
+        ctk.CTkLabel(form_frame, text="Tipply auth_token (do prawdziwych e-maili):", font=APP_FONT_BOLD).pack(anchor="w", padx=25, pady=(10, 2))
 
-        ctk.CTkLabel(auth_header_frame, text="Tipply Sesja (auth_token do pobierania e-maili):", font=APP_FONT_BOLD).pack(side="left")
+        auth_btns = ctk.CTkFrame(form_frame, fg_color="transparent")
+        auth_btns.pack(fill="x", padx=25, pady=(0, 4))
         ctk.CTkButton(
-            auth_header_frame, text="🔍 Wykryj z przeglądarki", font=APP_FONT_SMALL,
-            width=170, height=30, fg_color="#10b981", hover_color="#059669",
-            command=self.settings_detect_tipply
-        ).pack(side="right")
+            auth_btns, text="🔎 Skanuj ciasteczka", font=APP_FONT_SMALL, width=150, height=30,
+            fg_color="#10b981", hover_color="#059669",
+            command=lambda: self.settings_session(False)
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            auth_btns, text="🌐 Tryb DevTools", font=APP_FONT_SMALL, width=150, height=30,
+            fg_color="#334155", hover_color="#475569",
+            command=lambda: self.settings_session(True)
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            auth_btns, text="♻ Odśwież sesję", font=APP_FONT_SMALL, width=140, height=30,
+            fg_color="#3b82f6", hover_color="#2563eb",
+            command=self.settings_refresh_now
+        ).pack(side="left")
 
         self.entry_tipply_auth = ctk.CTkEntry(form_frame, width=600, font=APP_FONT, fg_color="#12141a", border_color="#242833")
         self.entry_tipply_auth.pack(padx=25)
 
-        self.lbl_settings_status = ctk.CTkLabel(form_frame, text="", font=APP_FONT_SMALL)
+        self.lbl_settings_status = ctk.CTkLabel(form_frame, text="", font=APP_FONT_SMALL, wraplength=600)
         self.lbl_settings_status.pack(anchor="w", padx=25, pady=(2, 0))
+
+        self.settings_diag = ctk.CTkTextbox(
+            form_frame, height=96, width=600, font=APP_FONT_MONO,
+            fg_color="#0f1116", border_width=1, border_color="#242833", corner_radius=10,
+            state="disabled", wrap="word"
+        )
+        self.settings_diag.pack(padx=25, pady=(6, 0))
+
+        self.settings_auto_toggle = ctk.CTkCheckBox(
+            form_frame,
+            text="Automatyczne odświeżanie sesji i Cloudflare w tle",
+            font=APP_FONT_SMALL, variable=self.settings_auto_var,
+            checkbox_width=18, checkbox_height=18, border_width=2,
+            fg_color="#3b82f6", hover_color="#2563eb"
+        )
+        self.settings_auto_toggle.pack(anchor="w", padx=25, pady=(6, 0))
 
         ctk.CTkButton(
             form_frame, text="ZAPISZ ZMIANY", font=APP_FONT_BOLD,
@@ -763,43 +853,32 @@ class TipplyBridgeApp:
             command=self.save_settings
         ).pack(pady=(14, 10))
 
-    def settings_detect_tipply(self):
-        self.lbl_settings_status.configure(text="⏳ Przeszukiwanie przeglądarek...", text_color="#f1c40f")
-        self.root.update_idletasks()
+    def settings_session(self, allow_cdp):
+        self.lbl_settings_status.configure(text="⏳ Szukam sesji Tipply...", text_color="#f1c40f")
 
-        token = tipply_auth.find_tipply_auth_token_in_browsers()
-        if not token:
-            self.lbl_settings_status.configure(
-                text="❌ Nie znaleziono sesji w przeglądarce. Zaloguj się na tipply.pl.",
-                text_color="#ef4444"
-            )
-            return
+        def done(ok, txt):
+            self.lbl_settings_status.configure(text=txt, text_color="#10b981" if ok else "#f59e0b")
+            if ok:
+                self.entry_tipply_auth.delete(0, 'end')
+                self.entry_tipply_auth.insert(0, self.config.get("tipply_auth_token", ""))
 
-        prof = tipply_auth.get_tipply_user_profile(token)
-        self.entry_tipply_auth.delete(0, 'end')
-        self.entry_tipply_auth.insert(0, token)
+        self.run_session_scan(
+            allow_cdp,
+            lambda txt, color: self.lbl_settings_status.configure(text=txt, text_color=color),
+            done,
+            diag_box=self.settings_diag,
+        )
 
-        if prof and isinstance(prof, dict):
-            user_id = prof.get("id")
-            username = prof.get("username", "Konto")
-            self.config["tipply_username"] = username
-            if user_id and not self.entry_tipply.get().strip():
-                self.entry_tipply.delete(0, 'end')
-                self.entry_tipply.insert(0, str(user_id))
+    def settings_refresh_now(self):
+        self.lbl_settings_status.configure(text="⏳ Odświeżam sesję i clearance...", text_color="#f1c40f")
 
-            # Pobranie awatara
-            avatar_url = prof.get("google_avatar_url")
-            self.get_avatar_image(username, avatar_url)
+        def done(ok, txt):
+            self.lbl_settings_status.configure(text=txt, text_color="#10b981" if ok else "#f59e0b")
+            if ok:
+                self.entry_tipply_auth.delete(0, 'end')
+                self.entry_tipply_auth.insert(0, self.config.get("tipply_auth_token", ""))
 
-            self.lbl_settings_status.configure(
-                text=f"✅ Aktywna sesja Tipply ({username})!",
-                text_color="#10b981"
-            )
-        else:
-            self.lbl_settings_status.configure(
-                text="⚠️ Znaleziono token, lecz sesja wygasła. Zaloguj się ponownie na tipply.pl.",
-                text_color="#f59e0b"
-            )
+        self.refresh_session_now(allow_cdp=True, status_cb=done)
 
     def hide_all_frames(self):
         for f in [self.main_frame, self.settings_frame, self.wizard_frame]:
@@ -811,20 +890,26 @@ class TipplyBridgeApp:
         self.main_frame.pack(fill="both", expand=True)
 
     def show_settings(self):
-        if self.is_running: return
+        if self.is_running:
+            return
         self.entry_jwt.delete(0, 'end'); self.entry_jwt.insert(0, self.config.get("se_jwt", ""))
         self.entry_channel.delete(0, 'end'); self.entry_channel.insert(0, self.config.get("se_channel_id", ""))
-        self.entry_tipply.delete(0, 'end'); self.entry_tipply.insert(0, self.config.get("tipply_token", ""))
+        self.entry_tipply.delete(0, 'end'); self.entry_tipply.insert(0, self.config.get("tipply_widget_id", ""))
         self.entry_tipply_auth.delete(0, 'end'); self.entry_tipply_auth.insert(0, self.config.get("tipply_auth_token", ""))
+        self.settings_auto_var.set(bool(self.config.get("auto_refresh", True)))
         self.lbl_settings_status.configure(text="")
         self.hide_all_frames()
         self.settings_frame.pack(fill="both", expand=True)
+        self.render_diag(self.settings_diag)
 
     def save_settings(self):
         self.config["se_jwt"] = self.entry_jwt.get().replace("Bearer", "").strip()
         self.config["se_channel_id"] = self.entry_channel.get().strip()
-        self.config["tipply_token"] = self.extract_tipply_token(self.entry_tipply.get())
+        self.config["tipply_widget_id"] = parse_widget_id(self.entry_tipply.get())
         self.config["tipply_auth_token"] = self.entry_tipply_auth.get().strip()
+        self.config["auto_refresh"] = bool(self.settings_auto_var.get())
+        if self.config["tipply_auth_token"]:
+            self.session.adopt(self.config["tipply_auth_token"], "ustawienia")
         self.save_config()
         self.update_user_profile_display()
         self.show_main()
@@ -832,8 +917,7 @@ class TipplyBridgeApp:
     # --- DZIENNIK ZDARZEŃ ---
     def poll_log_queue(self):
         while not self.log_queue.empty():
-            line = self.log_queue.get()
-            self._insert_log_line(line)
+            self._insert_log_line(self.log_queue.get())
         self.root.after(100, self.poll_log_queue)
 
     def _insert_log_line(self, line):
@@ -864,16 +948,12 @@ class TipplyBridgeApp:
             self.log_text.insert("end", line + "\n", "normal")
 
         end_index = self.log_text.index("end-1c")
-
-        # Efekt "wskoczenia" nowego logu
         self.log_text.tag_add("new_line", start_index, end_index)
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
-
         self.root.after(350, lambda: self.log_text.tag_remove("new_line", "1.0", "end"))
 
     def update_status(self, connected):
-        """Bezpieczna wielowątkowo zmiana stanu UI"""
         self.root.after(0, lambda: self._apply_status_ui(connected))
 
     def _apply_status_ui(self, connected):
@@ -885,101 +965,207 @@ class TipplyBridgeApp:
             self.lbl_status.configure(text="🔴 Rozłączono", text_color="#f87171")
             self.btn_toggle.configure(text="⏻ START", fg_color="#10b981", hover_color="#059669")
             self.is_running = False
+            self.stop_event.clear()
+
+    def _close_active_resp(self):
+        resp = self._active_resp
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            self._active_resp = None
 
     def toggle_connection(self):
         if not self.is_running:
             self.logger.info("Uruchamianie mostu...")
             self.is_running = True
-            threading.Thread(target=self.run_bridge, daemon=True).start()
+            self.stop_event.clear()
+            self.worker = threading.Thread(target=self.run_bridge, daemon=True)
+            self.worker.start()
         else:
             self.logger.info("Zatrzymywanie mostka...")
             self.is_running = False
-            if self.sio:
-                try: self.sio.disconnect()
-                except Exception: pass
+            self.stop_event.set()
+            self._close_active_resp()
+            self.session.stop()
+            self.update_status(False)
+
+    # --- CACHE E-MAILI ---
+    def prefetch_emails(self):
+        if not self.session.token:
+            return
+        found = self.session.prefetch_recent_emails()
+        if found:
+            self.email_cache.update(found)
+            self.logger.info(f"📧 W pamięci {len(self.email_cache)} adresów z historii wpłat")
+
+    def email_refresher(self):
+        while self.is_running and not self.stop_event.is_set():
+            self.prefetch_emails()
+            if self.stop_event.wait(180):
+                break
 
     def run_bridge(self):
-        tipply_id = self.config.get("tipply_token")
-        if not tipply_id:
-            self.logger.error("❌ Brak identyfikatora widżetu / konta Tipply.")
+        candidates = [c for c in (self.config.get("tipply_widget_id"), self.config.get("tipply_user_id")) if c]
+        if not candidates:
+            self.logger.error("❌ Brak linku/ID widgetu Tipply.")
             self.update_status(False)
             return
 
-        namespace = f"/{tipply_id}"
+        if self.config.get("auto_refresh", True):
+            self.session._allow_cdp = True
+
+        token = self.config.get("tipply_auth_token")
+        if token:
+            self.session.adopt(token, "start")
+            ok, msg, src = self.session.refresh(force=True)
+            if ok:
+                self.logger.info(f"📧 Sesja aktywna ({src}) — e-maile widzów będą prawdziwe")
+                if self.session.cf_ready:
+                    self.logger.info("🌐 Cloudflare clearance gotowy")
+                self.prefetch_emails()
+                if self.config.get("auto_refresh", True):
+                    self.session.start_keepalive()
+                threading.Thread(target=self.email_refresher, daemon=True).start()
+            else:
+                self.logger.warning(f"⚠️ {msg} — e-maile zastępcze.")
+        else:
+            self.logger.warning("⚠️ Brak sesji — e-maile zastępcze. Dodaj auth_token w ustawieniach.")
+
         self.update_status(True)
+        backoff = 1
 
-        while self.is_running:
-            try:
-                self.sio = socketio.Client(logger=False, engineio_logger=False, reconnection=True, reconnection_delay=3)
+        while self.is_running and not self.stop_event.is_set():
+            ticket = None
+            last_err = ""
 
-                @self.sio.event(namespace=namespace)
-                def connect():
-                    self.logger.info("🌐 Połączono z serwerem alertów Tipply!")
-
-                @self.sio.event(namespace=namespace)
-                def disconnect():
-                    if self.is_running:
-                        self.logger.warning("⚠️ Rozłączono z Tipply. Próba ponownego połączenia...")
-
-                @self.sio.on('alert', namespace=namespace)
-                def on_alert(data):
-                    try:
-                        tip_id = data.get('payment_id') or data.get('id')
-                        nick = data.get('nickname', 'Widz')
-                        amount_pln = float(data.get('amount', 0)) / 100.0
-                        message = data.get('message', '')
-
-                        if tip_id in self.processed_tips:
-                            return
-
-                        if amount_pln > 0:
-                            self.logger.info(f"🔔 DONEJT: {nick} - {amount_pln:.2f} PLN")
-
-                            # 1. Próba pobrania prawdziwego maila z Tipply (NAJWYŻSZY PRIORYTET z pętlą retry)
-                            real_email = None
-                            auth_token = self.config.get("tipply_auth_token")
-                            if auth_token:
-                                real_email = tipply_auth.fetch_real_email_from_tipply(
-                                    auth_token,
-                                    tip_id=tip_id,
-                                    payment_id=data.get('payment_id'),
-                                    nickname=nick,
-                                    amount_pln=amount_pln,
-                                    max_attempts=5
-                                )
-
-                            # 2. Wybór adresu e-mail (prawdziwy lub awaryjny)
-                            if real_email:
-                                self.logger.info("📧 Pobrano dane widza z Tipply")
-                                final_email = real_email
-                            elif auth_token:
-                                clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or 'widz'
-                                safe_id = str(tip_id or 'anon')[:8]
-                                final_email = f"{clean_nick}_{safe_id}@tipply.pl"
-                                self.logger.warning("⚠️ Nie odnaleziono wpłaty w historii Tipply (alert testowy?) – użyto adresu zastępczego")
-                            else:
-                                clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or 'widz'
-                                safe_id = str(tip_id or 'anon')[:8]
-                                final_email = f"{clean_nick}_{safe_id}@tipply.pl"
-                                self.logger.info("ℹ️ Tryb widgetu (brak sesji Tipply) – wygenerowano bezpieczny adres zastępczy")
-
-                            # 3. Wysłanie do StreamElements
-                            self.send_to_streamelements(nick, amount_pln, message, final_email, tip_id)
-                            self.processed_tips.add(tip_id)
-                    except Exception as ex:
-                        self.logger.error(f"🔥 Błąd przetwarzania donejta: {ex}")
-
-                self.sio.connect("https://alert-ws.tipply.pl", namespaces=[namespace], transports=['websocket', 'polling'])
-                self.sio.wait()
-
-            except Exception as e:
-                if not self.is_running:
+            for cid in candidates:
+                try:
+                    ticket = self.request_ticket(cid)
+                except Exception as e:
+                    last_err = str(e)
+                    ticket = None
+                if ticket:
                     break
-                self.logger.warning("⚠️ Błąd sieci Tipply. Ponawianie połączenia za 5s...")
-                time.sleep(5)
+
+            if not ticket:
+                self.logger.warning(f"⚠️ Nie udało się pobrać biletu Tipply ({last_err or 'HTTP/404'}).")
+                if self.stop_event.wait(backoff):
+                    break
+                backoff = min(backoff * 2, 30)
+                continue
+
+            try:
+                with requests.get(
+                    f"{EVENTS_HOST}/stream",
+                    params={"ticket": ticket, "alerts": "1"},
+                    headers={
+                        "User-Agent": "Mozilla/5.0",
+                        "Accept": "text/event-stream",
+                        "Cache-Control": "no-cache",
+                        "Origin": WIDGET_HOST,
+                        "Referer": WIDGET_HOST + "/",
+                    },
+                    stream=True,
+                    timeout=(10, 300),
+                ) as resp:
+                    self._active_resp = resp
+                    if resp.status_code != 200:
+                        raise RuntimeError(f"HTTP {resp.status_code}")
+
+                    self.logger.info("🌐 Połączono z Tipply (SSE).")
+                    backoff = 1
+
+                    ev = None
+                    for raw in resp.iter_lines(chunk_size=1024):
+                        if not self.is_running or self.stop_event.is_set():
+                            break
+                        if raw is None:
+                            continue
+
+                        line = raw.decode("utf-8", "replace")
+
+                        if line == "":
+                            ev = None
+                        elif line.startswith(":"):
+                            continue
+                        elif line.startswith("event:"):
+                            ev = line[6:].strip()
+                        elif line.startswith("data:") and ev == "alert":
+                            try:
+                                self.handle_alert(json.loads(line[5:].strip()))
+                            except json.JSONDecodeError:
+                                self.logger.warning("⚠️ Nieparsowalny alert SSE.")
+            except Exception as e:
+                if self.is_running and not self.stop_event.is_set():
+                    self.logger.warning(f"⚠️ Błąd strumienia Tipply: {e}")
+                    if "403" in str(e):
+                        self.session.refresh(force=True, allow_cdp=True)
+            finally:
+                self._active_resp = None
+
+            if self.is_running and not self.stop_event.is_set():
+                self.logger.info("ℹ️ Wznawianie połączenia...")
+                if self.stop_event.wait(backoff):
+                    break
+                backoff = min(backoff * 2, 30)
 
         self.update_status(False)
         self.logger.info("⏹ Mostek został pomyślnie zatrzymany.")
+
+    def resolve_email(self, data, tip_id, nick, amount_pln):
+        """Kolejność: payload alertu -> cache historii -> zapytanie na żywo."""
+        email = (data.get("email") or "").strip()
+        if email:
+            return email, "alert"
+
+        for key in (str(tip_id), str(data.get("payment_id") or "")):
+            if key and key in self.email_cache:
+                return self.email_cache[key], "cache"
+
+        if self.session.token:
+            email = self.session.fetch_real_email(
+                tip_id=tip_id,
+                payment_id=data.get("payment_id"),
+                nickname=nick,
+                amount_pln=amount_pln,
+                max_attempts=4
+            )
+            if email:
+                self.email_cache[str(tip_id)] = email
+                return email, "historia"
+
+        return "", "brak"
+
+    def handle_alert(self, data):
+        try:
+            tip_id = data.get("payment_id") or data.get("id")
+            nick = data.get("nickname") or "Widz"
+            amount_pln = float(data.get("amount", 0)) / 100.0
+            message = data.get("message", "")
+
+            if not tip_id or tip_id in self.processed_tips or amount_pln <= 0:
+                return
+
+            self.logger.info(f"🔔 DONEJT: {nick} - {amount_pln:.2f} PLN")
+
+            email, source = self.resolve_email(data, tip_id, nick, amount_pln)
+
+            if email:
+                self.logger.info(f"📧 E-mail z: {source}")
+            else:
+                clean_nick = re.sub(r'[^a-zA-Z0-9]', '', nick).lower() or "widz"
+                email = f"{clean_nick}_{str(tip_id)[:8]}@tipply.pl"
+                self.logger.info("ℹ️ Adres zastępczy (brak sesji lub wpisu w historii)")
+
+            self.send_to_streamelements(nick, amount_pln, message, email, tip_id)
+
+            self.processed_tips.add(tip_id)
+            if len(self.processed_tips) > 2000:
+                self.processed_tips = set(list(self.processed_tips)[-1000:])
+        except Exception as ex:
+            self.logger.error(f"🔥 Błąd przetwarzania donejta: {ex}")
 
     def send_to_streamelements(self, user, amount, message, tip_email, payment_id):
         url = f"https://api.streamelements.com/kappa/v2/tips/{self.config['se_channel_id']}"
@@ -997,32 +1183,39 @@ class TipplyBridgeApp:
             "transactionId": str(payment_id) if payment_id else None
         }
 
-        try:
-            r = requests.post(url, json=data, headers=headers, timeout=5)
-            if r.status_code == 200:
-                self.logger.info(f"✅ Przekazano do StreamElements ({amount:.2f} PLN)")
-            elif r.status_code == 400:
-                msg = ""
-                try: msg = r.json().get("message", "")
-                except Exception: pass
-                self.logger.error(f"🔥 StreamElements odrzucił żądanie (kod 400): {msg}")
-            else:
-                err = ""
-                msg = ""
-                try:
-                    err = r.json().get("error", "")
-                    msg = r.json().get("message", "")
-                except Exception: pass
-                self.logger.error(f"🔥 StreamElements zwrócił błąd {r.status_code}: {err} {msg}".strip())
-        except Exception:
-            self.logger.error("🔥 Błąd sieci podczas wysyłania do StreamElements.")
+        for attempt in range(4):
+            if not self.is_running:
+                return
+            try:
+                r = requests.post(url, json=data, headers=headers, timeout=8)
+                if 200 <= r.status_code < 300:
+                    self.logger.info(f"✅ Przekazano do StreamElements ({amount:.2f} PLN)")
+                    return
+                if r.status_code in (401, 403):
+                    self.logger.error("🔥 StreamElements odrzucił JWT (401/403).")
+                    return
+                if 400 <= r.status_code < 500 and r.status_code != 429:
+                    msg = ""
+                    try:
+                        msg = r.json().get("message", "")
+                    except Exception:
+                        pass
+                    self.logger.error(f"🔥 StreamElements odrzucił żądanie ({r.status_code}): {msg}")
+                    return
+                self.logger.warning(f"⚠️ StreamElements {r.status_code}, próba {attempt + 1}/4")
+            except Exception:
+                self.logger.warning(f"⚠️ Błąd sieci przy wysyłce do SE, próba {attempt + 1}/4")
+
+            if self.stop_event.wait(1 + attempt):
+                return
+
+        self.logger.error(f"🔥 Nie udało się przekazać donejta (tx: {payment_id})")
 
     # --- SYSTEM TRAY ---
     def create_image(self):
         icon_path = "logo.ico"
         if hasattr(sys, '_MEIPASS'):
             icon_path = os.path.join(sys._MEIPASS, "logo.ico")
-
         try:
             return Image.open(icon_path)
         except Exception:
@@ -1043,9 +1236,12 @@ class TipplyBridgeApp:
 
     def show_window_from_tray(self, icon=None, item=None):
         if self.tray_icon:
-            try: self.tray_icon.stop()
-            except Exception: pass
+            try:
+                self.tray_icon.stop()
+            except Exception:
+                pass
         self.root.after(0, self.root.deiconify)
+
 
 if __name__ == "__main__":
     try:
